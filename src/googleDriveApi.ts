@@ -159,7 +159,11 @@ export class GoogleDriveApi {
 		return currentParentId;
 	}
 
-	async listAllVaultFiles(rootFolderId: string): Promise<DriveFile[]> {
+	async listAllVaultFiles(rootFolderId: string, options?: { scanAllFolders?: boolean; includeConfig?: boolean }): Promise<DriveFile[]> {
+		if (options?.scanAllFolders) {
+			return await this.crawlFolderTree(rootFolderId, Boolean(options.includeConfig));
+		}
+
 		let files: DriveFile[] = [];
 		let pageToken = '';
 
@@ -185,6 +189,61 @@ export class GoogleDriveApi {
 			}
 			pageToken = res.nextPageToken || '';
 		} while (pageToken);
+
+		return files;
+	}
+
+	private async crawlFolderTree(rootFolderId: string, includeConfig: boolean): Promise<DriveFile[]> {
+		const files: DriveFile[] = [];
+		const queue: { id: string; prefix: string }[] = [{ id: rootFolderId, prefix: '' }];
+		const concurrency = 6;
+
+		const shouldSkipPath = (vaultPath: string, isFolder: boolean): boolean => {
+			if (vaultPath === '.trash' || vaultPath.startsWith('.trash/')) return true;
+			if (vaultPath === 'ObSync Log.md') return true;
+			if (vaultPath === '.obsidian/plugins/obsync' || vaultPath.startsWith('.obsidian/plugins/obsync/')) return true;
+			if (vaultPath.startsWith('.obsidian') && !includeConfig) return true;
+			if (!isFolder) {
+				if (vaultPath.includes('workspace.json') || vaultPath.includes('workspace-mobile.json')) return true;
+				const base = vaultPath.includes('/') ? vaultPath.substring(vaultPath.lastIndexOf('/') + 1) : vaultPath;
+				if (base === 'desktop.ini' || base === '.DS_Store' || base === 'Thumbs.db') return true;
+			}
+			return false;
+		};
+
+		while (queue.length > 0) {
+			const batch = queue.splice(0, concurrency);
+			await Promise.all(batch.map(async ({ id, prefix }) => {
+				let pageToken = '';
+				const q = `'${id}' in parents and trashed=false`;
+				do {
+					const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,description)&pageSize=1000${pageToken ? `&pageToken=${pageToken}` : ''}`;
+					const res = await this.request(url);
+					if (res.files) {
+						for (const f of res.files) {
+							const computedPath = prefix ? `${prefix}/${f.name}` : f.name;
+							const isFolder = f.mimeType === 'application/vnd.google-apps.folder';
+							if (shouldSkipPath(computedPath, isFolder)) continue;
+
+							if (isFolder) {
+								this.folderCache.set(computedPath, f.id);
+								queue.push({ id: f.id, prefix: computedPath });
+							} else if (!f.mimeType.startsWith('application/vnd.google-apps.')) {
+								const vaultPath = f.description || computedPath;
+								files.push({
+									id: f.id,
+									name: f.name,
+									mimeType: f.mimeType,
+									modifiedTime: f.modifiedTime,
+									vaultPath
+								});
+							}
+						}
+					}
+					pageToken = res.nextPageToken || '';
+				} while (pageToken);
+			}));
+		}
 
 		return files;
 	}

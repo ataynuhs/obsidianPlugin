@@ -7,6 +7,7 @@ export interface ObSyncSettings {
 	autoSyncInterval: number; // in minutes, 0 means manual only
 	syncOnStartup: boolean;
 	syncConfig: boolean;
+	scanAllDriveFolders: boolean;
 	refreshToken: string; // Stored securely
 	lastSyncTime: number;
 }
@@ -17,6 +18,7 @@ export const DEFAULT_SETTINGS: ObSyncSettings = {
 	autoSyncInterval: 0,
 	syncOnStartup: false,
 	syncConfig: false,
+	scanAllDriveFolders: false,
 	refreshToken: '',
 	lastSyncTime: 0
 }
@@ -42,8 +44,8 @@ export class ObSyncSettingTab extends PluginSettingTab {
 				.setPlaceholder('https://...')
 				.setValue(this.plugin.settings.proxyUrl)
 				.onChange(async (value) => {
-					// Clean up trailing slash
-					this.plugin.settings.proxyUrl = value.replace(/\/$/, '');
+					// Trim whitespace and trailing slashes
+					this.plugin.settings.proxyUrl = value.trim().replace(/\/+$/, '');
 					await this.plugin.saveSettings();
 				}));
 
@@ -118,6 +120,16 @@ export class ObSyncSettingTab extends PluginSettingTab {
 				.setValue(this.plugin.settings.syncConfig)
 				.onChange(async (value) => {
 					this.plugin.settings.syncConfig = value;
+					await this.plugin.saveSettings();
+				}));
+
+		new Setting(containerEl)
+			.setName('Scan All Drive Folders (Google Drive Desktop Compatibility)')
+			.setDesc('Crawl the Drive sync folder tree instead of relying only on appProperties metadata. Slower, but discovers files uploaded via Google Drive for Desktop or Drive Web (requires full Drive scope on proxy).')
+			.addToggle(toggle => toggle
+				.setValue(this.plugin.settings.scanAllDriveFolders)
+				.onChange(async (value) => {
+					this.plugin.settings.scanAllDriveFolders = value;
 					await this.plugin.saveSettings();
 				}));
 	}

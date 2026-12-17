@@ -12,7 +12,9 @@ export default {
     if (url.pathname === "/login") {
       const vault = url.searchParams.get("vault") || "ObsidianSync";
       const redirectUri = `${url.origin}/callback`;
-      const scope = encodeURIComponent("https://www.googleapis.com/auth/drive.file");
+      // Request full Google Drive scope so ObSync can discover and sync files
+      // added via Google Drive for Desktop or Drive Web (in addition to ObSync-created files).
+      const scope = encodeURIComponent("https://www.googleapis.com/auth/drive");
       
       const state = encodeURIComponent(vault);
       const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${env.GOOGLE_CLIENT_ID}&redirect_uri=${redirectUri}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${state}`;
@@ -56,6 +58,13 @@ export default {
       }
 
       const data = await tokenRes.json();
+
+      if (!data.refresh_token) {
+        return new Response(
+          "Google did not return a refresh_token. Please revoke ObSync access in your Google Account (myaccount.google.com/permissions) and re-authenticate.",
+          { status: 400 }
+        );
+      }
       
       // Redirect back to Obsidian using custom URI scheme
       // Note: The plugin must register 'obsidian://obsync-auth'
@@ -63,6 +72,12 @@ export default {
       if (state) {
         obsidianRedirect += `&vault=${encodeURIComponent(state)}`;
       }
+      const escapedHref = obsidianRedirect
+        .replace(/&/g, "&amp;")
+        .replace(/"/g, "&quot;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+      const jsRedirect = JSON.stringify(obsidianRedirect);
       
       return new Response(
         `<html>
@@ -78,10 +93,10 @@ export default {
              <h2>Authentication Successful!</h2>
              <p>Redirecting you back to Obsidian...</p>
              <p>If nothing happens (Firefox users), please tap the button below:</p>
-             <a href="${obsidianRedirect}" class="btn">Open Obsidian</a>
+             <a href="${escapedHref}" class="btn">Open Obsidian</a>
              <script>
                setTimeout(() => {
-                 window.location.href = "${obsidianRedirect}";
+                 window.location.href = ${jsRedirect};
                }, 500);
              </script>
            </body>

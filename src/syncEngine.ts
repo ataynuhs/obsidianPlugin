@@ -140,6 +140,9 @@ export class SyncEngine {
 			for (const file of listed.files) {
 				if (file === this.statePath || file === this.logPath) continue;
 				if (file.startsWith('.trash/')) continue;
+
+				const baseName = file.includes('/') ? file.substring(file.lastIndexOf('/') + 1) : file;
+				if (baseName === 'desktop.ini' || baseName === '.DS_Store' || baseName === 'Thumbs.db') continue;
 				
 				if (file.startsWith('.obsidian/')) {
 					if (!this.plugin.settings.syncConfig) continue;
@@ -153,7 +156,7 @@ export class SyncEngine {
 					result.push({
 						path: file,
 						stat: stat,
-						name: file.includes('/') ? file.substring(file.lastIndexOf('/') + 1) : file
+						name: baseName
 					});
 				}
 			}
@@ -184,6 +187,11 @@ export class SyncEngine {
 			return;
 		}
 
+		const basePath: string | undefined = (this.plugin.app.vault.adapter as any)?.basePath;
+		if (basePath && /([\\/]|^)My Drive([\\/]|$)/i.test(basePath)) {
+			new Notice('Warning: Vault is inside Google Drive for Desktop. Prefer local vault to avoid competing syncs.', 6000);
+		}
+
 		this.syncLock = true;
 		this.pendingPlan = null;
 		
@@ -203,7 +211,10 @@ export class SyncEngine {
 			const folderName = this.plugin.settings.syncFolder;
 			const rootFolderId = await this.plugin.driveApi.ensureRootFolder(folderName);
 			
-			const driveFiles = await this.plugin.driveApi.listAllVaultFiles(rootFolderId);
+			const driveFiles = await this.plugin.driveApi.listAllVaultFiles(rootFolderId, {
+				scanAllFolders: this.plugin.settings.scanAllDriveFolders,
+				includeConfig: this.plugin.settings.syncConfig
+			});
 			const localFiles = await this.getLocalFiles();
 			const state = await this.loadState();
 
@@ -416,6 +427,7 @@ export class SyncEngine {
 				delete newState.files[path];
 				deletedFiles.push(path);
 				this.progress.completedDeletions++;
+				this.updateProgressUI();
 			});
 
 			// 2. Conflicts
@@ -432,6 +444,7 @@ export class SyncEngine {
 				const remoteContent = await this.plugin.driveApi.downloadFile(dFile.id);
 				await this.plugin.app.vault.adapter.writeBinary(conflictPath, remoteContent);
 				this.progress.completedDownloads++;
+				this.updateProgressUI();
 				
 				// B) Upload local file to overwrite remote
 				const lModTime = new Date(lFile.stat.mtime).toISOString();
@@ -444,6 +457,7 @@ export class SyncEngine {
 				
 				conflictFiles.push(path);
 				this.progress.completedUploads++;
+				this.updateProgressUI();
 			});
 
 			// 3. Uploads
@@ -460,6 +474,7 @@ export class SyncEngine {
 				newState.files[path] = { local: lFile.stat.mtime, drive: dFileRes.modifiedTime };
 				uploadedFiles.push(path);
 				this.progress.completedUploads++;
+				this.updateProgressUI();
 			});
 
 			// 4. Remote Deletions
@@ -472,6 +487,7 @@ export class SyncEngine {
 				delete newState.files[path];
 				deletedFiles.push(path);
 				this.progress.completedDeletions++;
+				this.updateProgressUI();
 			});
 
 			// 5. Downloads
@@ -482,9 +498,10 @@ export class SyncEngine {
 				
 				await this.plugin.app.vault.adapter.writeBinary(path, content);
 				const newStat = await this.plugin.app.vault.adapter.stat(path);
-				newState.files[path] = { local: newStat!.mtime, drive: dFile.modifiedTime };
+				newState.files[path] = { local: newStat ? newStat.mtime : Date.now(), drive: dFile.modifiedTime };
 				downloadedFiles.push(path);
 				this.progress.completedDownloads++;
+				this.updateProgressUI();
 			});
 
 			// 6. Unchanged Files
@@ -495,7 +512,7 @@ export class SyncEngine {
 					const dFile = plan.driveFiles.get(path);
 					newState.files[path] = { 
 						local: lFile.stat.mtime, 
-						drive: dFile ? dFile.modifiedTime : (typeof oldState === 'string' ? oldState : oldState.drive) 
+						drive: dFile ? dFile.modifiedTime : (oldState ? (typeof oldState === 'string' ? oldState : oldState.drive) : new Date(lFile.stat.mtime).toISOString())
 					};
 				}
 			}

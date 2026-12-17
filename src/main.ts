@@ -55,12 +55,16 @@ export default class ObSyncPlugin extends Plugin {
 
 		// Register the custom URI handler: obsidian://obsync-auth?refresh_token=...
 		this.registerObsidianProtocolHandler('obsync-auth', async (e: ObsidianProtocolData) => {
-			if (e.refresh_token && e.access_token && e.expires_in) {
+			if (e.error) {
+				console.error('ObSync auth callback error:', e.error);
+				return;
+			}
+			if (e.refresh_token && e.refresh_token !== 'undefined' && e.access_token && e.expires_in) {
 				const expiresIn = parseInt(e.expires_in, 10) || 3600;
 				await this.googleAuth.handleAuthCallback(e.refresh_token, e.access_token, expiresIn);
 				
 				// Re-render settings tab if it's currently open
-				const settingTab = this.app.setting.activeTab;
+				const settingTab = (this.app as any).setting?.activeTab;
 				if (settingTab instanceof ObSyncSettingTab) {
 					settingTab.display();
 				}

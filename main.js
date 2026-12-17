@@ -38,6 +38,7 @@ var DEFAULT_SETTINGS = {
   autoSyncInterval: 0,
   syncOnStartup: false,
   syncConfig: false,
+  scanAllDriveFolders: false,
   refreshToken: "",
   lastSyncTime: 0
 };
@@ -51,7 +52,7 @@ var ObSyncSettingTab = class extends import_obsidian.PluginSettingTab {
     containerEl.empty();
     containerEl.createEl("h2", { text: "ObSync - Google Drive Sync Settings" });
     new import_obsidian.Setting(containerEl).setName("Authentication Proxy URL").setDesc("The URL of your Cloudflare Worker Proxy (e.g. https://your-worker.workers.dev)").addText((text) => text.setPlaceholder("https://...").setValue(this.plugin.settings.proxyUrl).onChange(async (value) => {
-      this.plugin.settings.proxyUrl = value.replace(/\/$/, "");
+      this.plugin.settings.proxyUrl = value.trim().replace(/\/+$/, "");
       await this.plugin.saveSettings();
     }));
     new import_obsidian.Setting(containerEl).setName("Authenticate with Google Drive").setDesc(this.plugin.settings.refreshToken ? "You are currently authenticated." : "Click to authenticate and grant access to Google Drive.").addButton((button) => button.setButtonText(this.plugin.settings.refreshToken ? "Re-Authenticate" : "Authenticate").setCta().onClick(() => {
@@ -88,6 +89,10 @@ var ObSyncSettingTab = class extends import_obsidian.PluginSettingTab {
       this.plugin.settings.syncConfig = value;
       await this.plugin.saveSettings();
     }));
+    new import_obsidian.Setting(containerEl).setName("Scan All Drive Folders (Google Drive Desktop Compatibility)").setDesc("Crawl the Drive sync folder tree instead of relying only on appProperties metadata. Slower, but discovers files uploaded via Google Drive for Desktop or Drive Web (requires full Drive scope on proxy).").addToggle((toggle) => toggle.setValue(this.plugin.settings.scanAllDriveFolders).onChange(async (value) => {
+      this.plugin.settings.scanAllDriveFolders = value;
+      await this.plugin.saveSettings();
+    }));
   }
 };
 
@@ -99,18 +104,26 @@ var GoogleAuth = class {
     this.accessTokenExpiry = 0;
     this.plugin = plugin;
   }
+  getCleanProxyUrl() {
+    return (this.plugin.settings.proxyUrl || "").trim().replace(/\/+$/, "");
+  }
   startAuthFlow() {
-    if (!this.plugin.settings.proxyUrl) {
+    const proxyUrl = this.getCleanProxyUrl();
+    if (!proxyUrl) {
       new import_obsidian2.Notice("Please provide a Proxy URL in settings first.");
       return;
     }
     const vaultName = encodeURIComponent(this.plugin.app.vault.getName());
-    const loginUrl = `${this.plugin.settings.proxyUrl}/login?vault=${vaultName}`;
+    const loginUrl = `${proxyUrl}/login?vault=${vaultName}`;
     window.open(loginUrl);
     new import_obsidian2.Notice("Opened browser for Google Auth. Waiting for response...");
   }
   // This is called by main.ts when the obsidian://obsync-auth URI is triggered
   async handleAuthCallback(refreshToken, accessToken, expiresIn) {
+    if (!refreshToken || refreshToken === "undefined" || refreshToken === "null" || !accessToken) {
+      new import_obsidian2.Notice("Authentication failed: Missing valid Google tokens.");
+      return;
+    }
     this.plugin.settings.refreshToken = refreshToken;
     this.accessToken = accessToken;
     this.accessTokenExpiry = Date.now() + expiresIn * 1e3 - 6e4;
@@ -121,33 +134,42 @@ var GoogleAuth = class {
     if (this.accessToken && Date.now() < this.accessTokenExpiry) {
       return this.accessToken;
     }
-    if (!this.plugin.settings.refreshToken || !this.plugin.settings.proxyUrl) {
+    const proxyUrl = this.getCleanProxyUrl();
+    if (!this.plugin.settings.refreshToken || !proxyUrl) {
       return null;
     }
     try {
       const response = await (0, import_obsidian2.requestUrl)({
-        url: `${this.plugin.settings.proxyUrl}/refresh`,
+        url: `${proxyUrl}/refresh`,
         method: "POST",
         headers: {
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
           refresh_token: this.plugin.settings.refreshToken
-        })
+        }),
+        throw: false
       });
       if (response.status === 200) {
         const data = response.json;
         this.accessToken = data.access_token;
         this.accessTokenExpiry = Date.now() + data.expires_in * 1e3 - 6e4;
         return this.accessToken;
-      } else {
-        this.plugin.settings.refreshToken = "";
-        await this.plugin.saveSettings();
-        new import_obsidian2.Notice("Session expired or proxy error. Please re-authenticate.");
-        return null;
       }
+      const responseText = response.text || "";
+      if (responseText.includes("invalid_grant") || response.status === 400 || response.status === 401) {
+        this.plugin.settings.refreshToken = "";
+        this.accessToken = null;
+        this.accessTokenExpiry = 0;
+        await this.plugin.saveSettings();
+        new import_obsidian2.Notice("Google Drive session expired or revoked. Please re-authenticate in ObSync settings.");
+      } else {
+        new import_obsidian2.Notice(`Proxy error (${response.status}) refreshing token. Please try again.`);
+      }
+      return null;
     } catch (e) {
       console.error("Failed to refresh token via proxy", e);
+      new import_obsidian2.Notice("Network error contacting authentication proxy.");
       return null;
     }
   }
@@ -281,7 +303,10 @@ var GoogleDriveApi = class {
     }
     return currentParentId;
   }
-  async listAllVaultFiles(rootFolderId) {
+  async listAllVaultFiles(rootFolderId, options) {
+    if (options == null ? void 0 : options.scanAllFolders) {
+      return await this.crawlFolderTree(rootFolderId, Boolean(options.includeConfig));
+    }
     let files = [];
     let pageToken = "";
     const q = `trashed=false and appProperties has { key='syncFolderId' and value='${rootFolderId}' }`;
@@ -303,6 +328,63 @@ var GoogleDriveApi = class {
       }
       pageToken = res.nextPageToken || "";
     } while (pageToken);
+    return files;
+  }
+  async crawlFolderTree(rootFolderId, includeConfig) {
+    const files = [];
+    const queue = [{ id: rootFolderId, prefix: "" }];
+    const concurrency = 6;
+    const shouldSkipPath = (vaultPath, isFolder) => {
+      if (vaultPath === ".trash" || vaultPath.startsWith(".trash/"))
+        return true;
+      if (vaultPath === "ObSync Log.md")
+        return true;
+      if (vaultPath === ".obsidian/plugins/obsync" || vaultPath.startsWith(".obsidian/plugins/obsync/"))
+        return true;
+      if (vaultPath.startsWith(".obsidian") && !includeConfig)
+        return true;
+      if (!isFolder) {
+        if (vaultPath.includes("workspace.json") || vaultPath.includes("workspace-mobile.json"))
+          return true;
+        const base = vaultPath.includes("/") ? vaultPath.substring(vaultPath.lastIndexOf("/") + 1) : vaultPath;
+        if (base === "desktop.ini" || base === ".DS_Store" || base === "Thumbs.db")
+          return true;
+      }
+      return false;
+    };
+    while (queue.length > 0) {
+      const batch = queue.splice(0, concurrency);
+      await Promise.all(batch.map(async ({ id, prefix }) => {
+        let pageToken = "";
+        const q = `'${id}' in parents and trashed=false`;
+        do {
+          const url = `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,description)&pageSize=1000${pageToken ? `&pageToken=${pageToken}` : ""}`;
+          const res = await this.request(url);
+          if (res.files) {
+            for (const f of res.files) {
+              const computedPath = prefix ? `${prefix}/${f.name}` : f.name;
+              const isFolder = f.mimeType === "application/vnd.google-apps.folder";
+              if (shouldSkipPath(computedPath, isFolder))
+                continue;
+              if (isFolder) {
+                this.folderCache.set(computedPath, f.id);
+                queue.push({ id: f.id, prefix: computedPath });
+              } else if (!f.mimeType.startsWith("application/vnd.google-apps.")) {
+                const vaultPath = f.description || computedPath;
+                files.push({
+                  id: f.id,
+                  name: f.name,
+                  mimeType: f.mimeType,
+                  modifiedTime: f.modifiedTime,
+                  vaultPath
+                });
+              }
+            }
+          }
+          pageToken = res.nextPageToken || "";
+        } while (pageToken);
+      }));
+    }
     return files;
   }
   async uploadFile(targetFolderId, name, vaultPath, rootFolderId, content, existingId, modifiedTime) {
@@ -463,6 +545,9 @@ ${logContent}`);
           continue;
         if (file.startsWith(".trash/"))
           continue;
+        const baseName = file.includes("/") ? file.substring(file.lastIndexOf("/") + 1) : file;
+        if (baseName === "desktop.ini" || baseName === ".DS_Store" || baseName === "Thumbs.db")
+          continue;
         if (file.startsWith(".obsidian/")) {
           if (!this.plugin.settings.syncConfig)
             continue;
@@ -475,7 +560,7 @@ ${logContent}`);
           result.push({
             path: file,
             stat,
-            name: file.includes("/") ? file.substring(file.lastIndexOf("/") + 1) : file
+            name: baseName
           });
         }
       }
@@ -496,6 +581,7 @@ ${logContent}`);
     return result;
   }
   async runSync() {
+    var _a;
     if (this.syncLock) {
       new import_obsidian4.Notice("Sync already in progress...");
       return;
@@ -503,6 +589,10 @@ ${logContent}`);
     if (!this.plugin.settings.refreshToken) {
       new import_obsidian4.Notice("Cannot sync: Not authenticated with Google Drive.");
       return;
+    }
+    const basePath = (_a = this.plugin.app.vault.adapter) == null ? void 0 : _a.basePath;
+    if (basePath && /([\\/]|^)My Drive([\\/]|$)/i.test(basePath)) {
+      new import_obsidian4.Notice("Warning: Vault is inside Google Drive for Desktop. Prefer local vault to avoid competing syncs.", 6e3);
     }
     this.syncLock = true;
     this.pendingPlan = null;
@@ -520,7 +610,10 @@ ${logContent}`);
     try {
       const folderName = this.plugin.settings.syncFolder;
       const rootFolderId = await this.plugin.driveApi.ensureRootFolder(folderName);
-      const driveFiles = await this.plugin.driveApi.listAllVaultFiles(rootFolderId);
+      const driveFiles = await this.plugin.driveApi.listAllVaultFiles(rootFolderId, {
+        scanAllFolders: this.plugin.settings.scanAllDriveFolders,
+        includeConfig: this.plugin.settings.syncConfig
+      });
       const localFiles = await this.getLocalFiles();
       const state = await this.loadState();
       const driveFileMap = /* @__PURE__ */ new Map();
@@ -714,6 +807,7 @@ ${logContent}`);
         delete newState.files[path];
         deletedFiles.push(path);
         this.progress.completedDeletions++;
+        this.updateProgressUI();
       });
       await this.processConcurrently(plan.conflicts, 12, async (path) => {
         this.progress.currentFile = `[CONFLICT] ${path}`;
@@ -726,6 +820,7 @@ ${logContent}`);
         const remoteContent = await this.plugin.driveApi.downloadFile(dFile.id);
         await this.plugin.app.vault.adapter.writeBinary(conflictPath, remoteContent);
         this.progress.completedDownloads++;
+        this.updateProgressUI();
         const lModTime = new Date(lFile.stat.mtime).toISOString();
         const dirName = path.includes("/") ? path.substring(0, path.lastIndexOf("/")) : "";
         const targetFolderId = await this.plugin.driveApi.getOrCreateFolderTree(dirName, plan.rootFolderId);
@@ -734,6 +829,7 @@ ${logContent}`);
         newState.files[path] = { local: lFile.stat.mtime, drive: dFileRes.modifiedTime };
         conflictFiles.push(path);
         this.progress.completedUploads++;
+        this.updateProgressUI();
       });
       await this.processConcurrently(plan.uploads, 12, async (path) => {
         this.progress.currentFile = path;
@@ -748,6 +844,7 @@ ${logContent}`);
         newState.files[path] = { local: lFile.stat.mtime, drive: dFileRes.modifiedTime };
         uploadedFiles.push(path);
         this.progress.completedUploads++;
+        this.updateProgressUI();
       });
       await this.processConcurrently(plan.deletionsRemote, 12, async (path) => {
         this.progress.currentFile = path;
@@ -759,6 +856,7 @@ ${logContent}`);
         delete newState.files[path];
         deletedFiles.push(path);
         this.progress.completedDeletions++;
+        this.updateProgressUI();
       });
       await this.processConcurrently(plan.downloads, 12, async (path) => {
         this.progress.currentFile = path;
@@ -767,9 +865,10 @@ ${logContent}`);
         const content = await this.plugin.driveApi.downloadFile(dFile.id);
         await this.plugin.app.vault.adapter.writeBinary(path, content);
         const newStat = await this.plugin.app.vault.adapter.stat(path);
-        newState.files[path] = { local: newStat.mtime, drive: dFile.modifiedTime };
+        newState.files[path] = { local: newStat ? newStat.mtime : Date.now(), drive: dFile.modifiedTime };
         downloadedFiles.push(path);
         this.progress.completedDownloads++;
+        this.updateProgressUI();
       });
       for (const path of plan.localFiles.keys()) {
         if (!plan.uploads.includes(path) && !plan.deletionsLocal.includes(path) && !plan.downloads.includes(path) && !plan.conflicts.includes(path)) {
@@ -778,7 +877,7 @@ ${logContent}`);
           const dFile = plan.driveFiles.get(path);
           newState.files[path] = {
             local: lFile.stat.mtime,
-            drive: dFile ? dFile.modifiedTime : typeof oldState === "string" ? oldState : oldState.drive
+            drive: dFile ? dFile.modifiedTime : oldState ? typeof oldState === "string" ? oldState : oldState.drive : new Date(lFile.stat.mtime).toISOString()
           };
         }
       }
@@ -1023,10 +1122,15 @@ var ObSyncPlugin = class extends import_obsidian6.Plugin {
       }
     });
     this.registerObsidianProtocolHandler("obsync-auth", async (e) => {
-      if (e.refresh_token && e.access_token && e.expires_in) {
+      var _a;
+      if (e.error) {
+        console.error("ObSync auth callback error:", e.error);
+        return;
+      }
+      if (e.refresh_token && e.refresh_token !== "undefined" && e.access_token && e.expires_in) {
         const expiresIn = parseInt(e.expires_in, 10) || 3600;
         await this.googleAuth.handleAuthCallback(e.refresh_token, e.access_token, expiresIn);
-        const settingTab = this.app.setting.activeTab;
+        const settingTab = (_a = this.app.setting) == null ? void 0 : _a.activeTab;
         if (settingTab instanceof ObSyncSettingTab) {
           settingTab.display();
         }
